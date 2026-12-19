@@ -90,6 +90,8 @@ P.S. You can delete this when you're done too. It's your config now! :)
 vim.g.mapleader = " "
 vim.g.maplocalleader = " "
 
+require("ascendant").setup()
+
 -- Set to true if you have a Nerd Font installed and selected in the terminal
 vim.g.have_nerd_font = false
 
@@ -681,17 +683,13 @@ require("lazy").setup({
 			--        For example, to see the options for `lua_ls`, you could go to: https://luals.github.io/wiki/settings/
 			local servers = {
 				-- clangd = {},
-				-- gopls = {},
 				-- pyright = {},
 				-- rust_analyzer = {},
 				-- ... etc. See `:help lspconfig-all` for a list of all the pre-configured LSPs
 				--
-				-- Some languages (like typescript) have entire language plugins that can be useful:
-				--    https://github.com/pmizio/typescript-tools.nvim
-				--
-				-- But for many setups, the LSP (`tsserver`) will work just fine
-				-- tsserver = {},
-				--
+				ts_ls = {},
+				tailwindcss = {},
+				cssls = {},
 
 				omnisharp = {
 					settings = {
@@ -737,18 +735,18 @@ require("lazy").setup({
 			})
 			require("mason-tool-installer").setup({ ensure_installed = ensure_installed })
 
-			require("mason-lspconfig").setup({
-				handlers = {
-					function(server_name)
-						local server = servers[server_name] or {}
-						-- This handles overriding only values explicitly passed
-						-- by the server configuration above. Useful when disabling
-						-- certain features of an LSP (for example, turning off formatting for tsserver)
-						server.capabilities = vim.tbl_deep_extend("force", {}, capabilities, server.capabilities or {})
-						require("lspconfig")[server_name].setup(server)
-					end,
-				},
-			})
+			-- Mason v2 enables installed servers through Neovim's native LSP API.
+			for name, server in pairs(servers) do
+				server.capabilities = vim.tbl_deep_extend("force", {}, capabilities, server.capabilities or {})
+				vim.lsp.config(name, server)
+			end
+			require("mason-lspconfig").setup()
+
+			-- The Go toolchain and gopls are also available outside the editor.
+			if vim.fn.executable("gopls") == 1 then
+				vim.lsp.config("gopls", { capabilities = capabilities })
+				vim.lsp.enable("gopls")
+			end
 		end,
 	},
 
@@ -769,6 +767,10 @@ require("lazy").setup({
 		opts = {
 			notify_on_error = false,
 			format_on_save = function(bufnr)
+				-- Ascendant checks exact source hashes. Use <leader>f there explicitly.
+				if vim.b[bufnr].ascendant_game then
+					return
+				end
 				-- Disable "format_on_save lsp_fallback" for languages that don't
 				-- have a well standardized coding style. You can add additional
 				-- languages here or re-enable it for the disabled ones.
@@ -785,6 +787,7 @@ require("lazy").setup({
 				}
 			end,
 			formatters_by_ft = {
+				go = { "goimports", "gofmt", stop_after_first = true },
 				lua = { "stylua" },
 				-- Conform can also run multiple formatters sequentially
 				-- python = { "isort", "black" },
@@ -958,20 +961,33 @@ require("lazy").setup({
 	},
 	{ -- Highlight, edit, and navigate code
 		"nvim-treesitter/nvim-treesitter",
+		branch = "master", -- nvim-treesitter.configs API
 		build = ":TSUpdate",
-		main = "nvim-treesitter.configs", -- Sets main module to use for opts
+		config = function(_, opts)
+			-- The bundled go.mod grammar misreads "ignore ./node_modules" as a module.
+			local parsers = require("nvim-treesitter.parsers").get_parser_configs()
+			parsers.gomod.install_info.revision = "2e886870578eeba1927a2dc4bd2e2b3f598c5f9a"
+			require("nvim-treesitter.configs").setup(opts)
+		end,
 		-- [[ Configure Treesitter ]] See `:help nvim-treesitter`
 		opts = {
 			ensure_installed = {
 				"bash",
 				"c",
+				"css",
 				"diff",
+				"go",
+				"gomod",
+				"gosum",
+				"gowork",
 				"html",
 				"lua",
 				"luadoc",
 				"markdown",
 				"markdown_inline",
 				"query",
+				"tsx",
+				"typescript",
 				"vim",
 				"vimdoc",
 			},

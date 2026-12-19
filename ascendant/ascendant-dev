@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Build trusted local Ascendant sources. Worker proposals belong in the offline guest."""
+import argparse
+import base64
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+TOOLS = Path(__file__).resolve().parent
+HOME = Path.home()
+PG = HOME / ".local/share/ascendant/pgsql-18.7/bin"
+# Do not inherit a database URL, owner identity, app key, or Node/Go startup flags.
+ENV = dict(HOME=str(HOME), PATH=f"{HOME}/.local/share/go1.27.5/bin:/opt/homebrew/opt/node@24/bin:"
+           f"{PG}:/usr/bin:/bin:/opt/homebrew/bin", GOWORK="off", GOENV="off", GOTOOLCHAIN="local",
+           CGO_ENABLED="0", OTEL_SDK_DISABLED="true", LANG="en_US.UTF-8")
+
+
+def run(*args, env=ENV, **kwargs):
+    subprocess.run(args, env=env, check=True, **kwargs)
+
+
+def snapshot(game, dest):
+    # Include saved local work, leaving ignored files and private settings behind.
+    names = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=game
+    )
+    for name in os.fsdecode(names).split("\0")[:-1]:
+        src = game / name
+        if src.is_symlink() or src.resolve() != src or src.name.startswith(".env"):
+            sys.exit(f"Refusing redirected or environment input: {name}")
+        if src.is_file():
+            (dest / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest / name)
+
+
+def replace_generated(source, target, marker):
+    """Only swap a directory that this tool manages. Keep the last good copy on failure."""
+    previous = Path("previous-" + target.name)
+    if target.is_symlink() or (target.exists() and not (target / marker).is_file()):
+        sys.exit(f"Leaving unmanaged {target} alone.")
+    if target.exists():
+        target.rename(previous)
+    try:
+        source.rename(target)
+    except OSError:
+        if previous.exists():
+            previous.rename(target)
+        raise
+
+
+def dependencies(root, setup):
+    # TypeScript resolves packages in the parent. The harness hashes all of game/.
+    modules = root / "node_modules"
+    stamp = modules / ".ascendant-lock"
+    digest = hashlib.sha256(Path("package.json").read_bytes() + Path("package-lock.json").read_bytes()).hexdigest()
+    if setup:
+        run("go", "mod", "download")
+        run("go", "mod", "verify")
+        run("npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+        Path("node_modules/.ascendant-lock").write_text(digest)
+        replace_generated(Path("node_modules"), modules, stamp.name)
+        print("Dependencies ready. Open game/main.go or game/resources/js/pages/Welcome.tsx.")
+    elif modules.is_symlink() or not stamp.is_file() or stamp.read_text() != digest:
+        sys.exit("Run ascendant-dev setup for this checkout and lockfile.")
+
+
+def database(action, scratch):
+    # Only a private socket in a mode-0700 directory, never the user's PostgreSQL.
+    data = scratch / "db"
+    run("initdb", "-D", data, "-U", "postgres", "--no-locale", "-E", "UTF8",
+        "--auth-local=trust", "--auth-host=reject", stdout=subprocess.DEVNULL)
+    try:
+        run("pg_ctl", "-D", data, "-l", scratch / "postgres.log", "-o",
+            f"-c listen_addresses='' -k {scratch}", "-w", "start")
+        run("psql", "-X", "-h", scratch, "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1",
+            "-c", "CREATE ROLE builder LOGIN CREATEDB", "-c", "CREATE DATABASE app OWNER builder")
+        env = dict(ENV, DATABASE_URL=f"postgres://builder@/app?host={scratch}&sslmode=disable",
+                   APP_ENV="local", APP_NAME="Ascendant", APP_DEBUG="false", SESSION_DRIVER="memory",
+                   APP_KEY="base64:" + base64.b64encode(secrets.token_bytes(32)).decode())
+        run("./app", "migrate", env=env)
+        if action == "serve":
+            run("./preview", env=env)
+        else:
+            run("go", "test", "-mod=readonly", "-count=1", "./...", env=env)
+    finally:
+        if (data / "postmaster.pid").exists():
+            run("pg_ctl", "-D", data, "-m", "fast", "-w", "stop")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", default="serve", choices=["setup", "build", "test", "check", "serve"],
+                        help="install dependencies, build, test Go, check everything, or serve a disposable preview")
+    action = parser.parse_args().action
+    root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
+    game = root / "game"
+    if not (root / "harness/game/game_checks.py").is_file() or not (game / "go.mod").is_file():
+        sys.exit("Run inside the Ascendant checkout.")
+    if not (PG / "postgres").is_file():
+        sys.exit("Run ~/dotfiles/ascendant/install.sh first.")
+    os.umask(0o077)
+    local = root / ".local"
+    if local.is_symlink() or game.is_symlink():
+        sys.exit("Refusing a redirected game or .local directory.")
+    local.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=local, prefix="dev-") as directory:
+        work = Path(directory)
+        snapshot(game, work)
+        os.chdir(work)
+        if action != "test":
+            dependencies(root, action == "setup")
+            if action == "setup":
+                return
+            run("npm", "run", "types:check")
+            run("npm", "run", "build")
+        run("go", "build", "-mod=readonly", "-buildvcs=false", "-o", "app", ".")
+        if action == "build":
+            out = local / "ascendant-build"
+            dist = Path("ascendant-build")
+            dist.mkdir()
+            Path("public").rename(dist / "public")
+            Path("app").rename(dist / "app")
+            (dist / ".generated").touch()
+            replace_generated(dist, out, ".generated")
+            print(f"Built server and client in {out}")
+            return
+        if action == "check":
+            run("go", "vet", "-mod=readonly", "./...")
+        if action == "serve":
+            run("go", "build", "-mod=readonly", "-o", "preview", TOOLS / "preview.go")
+        with TemporaryDirectory(dir="/tmp", prefix="asc-dev-") as socket:
+            database(action, Path(socket))
+
+
+def interrupted(*_):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGHUP, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
+    except OSError as exc:
+        sys.exit(str(exc))
